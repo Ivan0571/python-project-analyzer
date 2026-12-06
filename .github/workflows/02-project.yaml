@@ -1,0 +1,44 @@
+name: 02 - Project CI
+on:
+  workflow_dispatch:
+  push:
+    branches: [main, master]
+
+permissions:
+  contents: read
+
+jobs:
+  produce:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Analyze demonstration project
+        run: python -m src.analyzer --input data/demo --output dist/demo
+      - name: Analyze analyzer source code
+        run: python -m src.analyzer --input src --output dist/self
+      - name: Upload HTML and JSON reports
+        uses: actions/upload-artifact@v4
+        with:
+          name: project-result
+          path: dist/
+          if-no-files-found: error
+          retention-days: 90
+  consume:
+    needs: produce
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - uses: actions/download-artifact@v4
+        with:
+          name: project-result
+          path: received/
+      - name: Verify downloaded reports
+        run: |
+          python -m scripts.verify_result received/demo
+          python -m scripts.verify_result received/self
