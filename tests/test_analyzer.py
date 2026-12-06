@@ -25,7 +25,7 @@ def test_rules(tmp_path):
                                    '    try:\n        exec(x)\n    except:\n        pass\n')
     report = analyze(tmp_path, 3, 2)
     assert report['summary']['by_code'] == {'LONG': 1, 'COMPLEX': 1, 'DYNAMIC': 2,
-                                            'BARE_EXCEPT': 1}
+                                            'BARE_EXCEPT': 1, 'EMPTY_EXCEPT': 1}
 
 
 def test_nested_complexity(tmp_path):
@@ -82,4 +82,21 @@ def test_artifact(tmp_path):
 def test_demo():
     report = analyze(Path('data/demo'))
     assert report['summary']['files'] == 2
-    assert report['summary']['by_code']['DYNAMIC'] == 1
+    assert report['summary']['by_code'] == {'DYNAMIC': 1, 'EMPTY_EXCEPT': 1}
+
+
+@pytest.mark.parametrize('body', ['    pass\n', '    pass\n    pass\n'])
+def test_empty_except(tmp_path, body):
+    (tmp_path / 'example.py').write_text(
+        'try:\n    value = 10 / 0\nexcept ZeroDivisionError:\n' + body
+    )
+    report = analyze(tmp_path)
+    assert report['summary']['by_code'] == {'EMPTY_EXCEPT': 1}
+    assert report['files'][0]['issues'][0]['line'] == 3
+
+
+def test_non_empty_except(tmp_path):
+    (tmp_path / 'example.py').write_text(
+        'try:\n    value = 10 / 0\nexcept ZeroDivisionError:\n    value = 0\n'
+    )
+    assert analyze(tmp_path)['summary']['issues'] == 0

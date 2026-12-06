@@ -39,47 +39,72 @@ class FunctionComplexity(ast.NodeVisitor):
     visit_Lambda = visit_FunctionDef
 
 
-def analyze_file(path, name, max_lines, max_complexity):
-    result = {'file': name, 'lines': 0, 'functions': 0, 'classes': 0, 'issues': []}
+def add_issue(result, code, line, message):
+    result['issues'].append({'code': code, 'line': line, 'message': message})
 
-    def issue(code, line, message):
-        result['issues'].append({'code': code, 'line': line, 'message': message})
 
+def parse_source(path, name, result):
+    """Read and validate source without executing it."""
     try:
         if path.stat().st_size > MAX_BYTES:
-            issue('READ', 1, 'Файл превышает лимит 2 МБ')
-            return result
+            add_issue(result, 'READ', 1, 'Файл превышает лимит 2 МБ')
+            return None
         with tokenize.open(path) as source:
             text = source.read()
         result['lines'] = len(text.splitlines())
         tree = ast.parse(text, filename=name)
-        compile(tree, name, 'exec')  # Validate context; never execute code.
+        compile(tree, name, 'exec')
+        return tree
     except SyntaxError as error:
-        issue('SYNTAX', error.lineno or 1, error.msg)
-        return result
+        add_issue(result, 'SYNTAX', error.lineno or 1, error.msg)
     except (OSError, UnicodeError, LookupError) as error:
-        issue('READ', 1, str(error))
-        return result
+        add_issue(result, 'READ', 1, str(error))
+    return None
 
+
+def analyze_function(node, result, max_lines, max_complexity):
+    result['functions'] += 1
+    length = node.end_lineno - node.lineno + 1
+    complexity = FunctionComplexity()
+    for statement in node.body:
+        complexity.visit(statement)
+    if length > max_lines:
+        add_issue(result, 'LONG', node.lineno,
+                  f'{node.name}: {length} строк (лимит {max_lines})')
+    if complexity.value > max_complexity:
+        add_issue(result, 'COMPLEX', node.lineno,
+                  f'{node.name}: сложность {complexity.value} (лимит {max_complexity})')
+
+
+def analyze_call(node, result):
+    if isinstance(node.func, ast.Name) and node.func.id in {'eval', 'exec'}:
+        add_issue(result, 'DYNAMIC', node.lineno,
+                  f'Проверьте использование {node.func.id}()')
+
+
+def analyze_exception(node, result):
+    if node.type is None:
+        add_issue(result, 'BARE_EXCEPT', node.lineno,
+                  'Обработчик перехватывает все исключения')
+    if all(isinstance(statement, ast.Pass) for statement in node.body):
+        add_issue(result, 'EMPTY_EXCEPT', node.lineno,
+                  'Обработчик исключения не выполняет никаких действий')
+
+
+def analyze_file(path, name, max_lines, max_complexity):
+    result = {'file': name, 'lines': 0, 'functions': 0, 'classes': 0, 'issues': []}
+    tree = parse_source(path, name, result)
+    if tree is None:
+        return result
     for node in ast.walk(tree):
         if isinstance(node, ast.ClassDef):
             result['classes'] += 1
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            result['functions'] += 1
-            length = node.end_lineno - node.lineno + 1
-            complexity = FunctionComplexity()
-            for statement in node.body:
-                complexity.visit(statement)
-            if length > max_lines:
-                issue('LONG', node.lineno, f'{node.name}: {length} строк (лимит {max_lines})')
-            if complexity.value > max_complexity:
-                issue('COMPLEX', node.lineno,
-                      f'{node.name}: сложность {complexity.value} (лимит {max_complexity})')
-        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
-            if node.func.id in {'eval', 'exec'}:
-                issue('DYNAMIC', node.lineno, f'Проверьте использование {node.func.id}()')
-        if isinstance(node, ast.ExceptHandler) and node.type is None:
-            issue('BARE_EXCEPT', node.lineno, 'Обработчик перехватывает все исключения')
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            analyze_function(node, result, max_lines, max_complexity)
+        elif isinstance(node, ast.Call):
+            analyze_call(node, result)
+        elif isinstance(node, ast.ExceptHandler):
+            analyze_exception(node, result)
     result['issues'].sort(key=lambda item: (item['line'], item['code']))
     return result
 
@@ -114,34 +139,42 @@ def analyze(root, max_lines=50, max_complexity=10):
             'max_complexity': max_complexity}, 'summary': summarize(files), 'files': files}
 
 
-def render_html(report):
-    def esc(value):
-        return html.escape(str(value))
-    summary = report['summary']
+def esc(value):
+    return html.escape(str(value))
+
+
+def render_cards(summary):
     labels = {'files': 'Файлы', 'lines': 'Строки', 'functions': 'Функции',
               'classes': 'Классы', 'issues': 'Замечания'}
-    cards = ''.join(f'<div class="metric">{label}<b>{summary[key]}</b></div>'
-                    for key, label in labels.items())
-    counts = summary['by_code']
-    bars = ''.join(f'<div>{esc(code)} <progress value="{count}" max="{max(counts.values())}"></progress> {count}</div>'
-                   for code, count in sorted(counts.items())) or '<p>Замечаний нет.</p>'
+    return ''.join(f'<div class="metric">{label}<b>{summary[key]}</b></div>'
+                   for key, label in labels.items())
+
+
+def render_bars(counts):
+    if not counts:
+        return '<p>Замечаний нет.</p>'
+    maximum = max(counts.values())
+    return ''.join(f'<div>{esc(code)} <progress value="{count}" max="{maximum}">'
+                   f'</progress> {count}</div>' for code, count in sorted(counts.items()))
+
+
+def render_rows(files):
     rows = []
-    for file in report['files']:
+    for file in files:
         details = '<br>'.join(f'{esc(i["code"])} · строка {i["line"]}: {esc(i["message"])}'
                               for i in file['issues']) or 'Нет замечаний'
         rows.append(f'<tr><td>{esc(file["file"])}</td><td>{file["lines"]}</td>'
                     f'<td>{file["functions"]}</td><td>{file["classes"]}</td><td>{details}</td></tr>')
-    return f'''<!doctype html><html lang="ru"><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Python Project Analyzer</title><style>
-body{{font:16px system-ui;color:#172638;background:#f4f7fa;margin:0}}main{{max-width:1100px;margin:auto;padding:32px}}
-header{{border-bottom:3px solid #197d83}}.metrics{{display:flex;flex-wrap:wrap;gap:12px;margin:24px 0}}
-.metric{{background:white;padding:18px;border-radius:10px;flex:1;min-width:100px}}b{{display:block;font-size:30px;color:#197d83}}
-section{{background:white;padding:20px;margin:20px 0;border-radius:10px;overflow:auto}}table{{border-collapse:collapse;width:100%}}td,th{{text-align:left;padding:12px;border-bottom:1px solid #ddd;vertical-align:top}}progress{{accent-color:#197d83}}small{{color:#52657a}}
-</style></head><body><main><header><h1>Python Project Analyzer</h1><p>Статический анализ исходного кода</p></header>
-<div class="metrics">{cards}</div><section><h2>Типы замечаний</h2>{bars}</section>
-<section><h2>Результаты по файлам</h2><table><thead><tr><th>Файл</th><th>Строки</th><th>Функции</th><th>Классы</th><th>Диагностика</th></tr></thead><tbody>{''.join(rows)}</tbody></table></section>
-<small>Лимиты: {report['limits']['max_lines']} строк на функцию, сложность {report['limits']['max_complexity']}. Замечания требуют ручной оценки; это не аудит безопасности.</small></main></body></html>'''
+    return ''.join(rows)
+
+
+def render_html(report):
+    template = Path(__file__).with_name('report_template.html').read_text(encoding='utf-8')
+    return template.format(cards=render_cards(report['summary']),
+                           bars=render_bars(report['summary']['by_code']),
+                           rows=render_rows(report['files']),
+                           max_lines=report['limits']['max_lines'],
+                           max_complexity=report['limits']['max_complexity'])
 
 
 def write_report(report, output):
@@ -156,12 +189,17 @@ def write_report(report, output):
     (output / 'manifest.json').write_text(json.dumps({'sha256': hashes}, indent=2), encoding='utf-8')
 
 
-def main():
+def build_parser():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--input', type=Path, required=True)
     parser.add_argument('--output', type=Path, default=Path('dist'))
     parser.add_argument('--max-lines', type=int, default=50)
     parser.add_argument('--max-complexity', type=int, default=10)
+    return parser
+
+
+def main():
+    parser = build_parser()
     args = parser.parse_args()
     try:
         report = analyze(args.input, args.max_lines, args.max_complexity)
